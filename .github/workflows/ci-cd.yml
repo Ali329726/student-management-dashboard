@@ -1,0 +1,368 @@
+name: EduTrack CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  cicd:
+    name: Build, Test and Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout source code
+      - name: Checkout source code
+        id: checkout
+        uses: actions/checkout@v4
+
+      # 2. Set up Python
+      - name: Set up Python
+        id: setup_python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 3. Install dependencies
+      - name: Install dependencies
+        id: install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # 4. Run tests
+      - name: Run Flask tests
+        id: test
+        run: pytest -v
+
+      # 5. Configure AWS using GitHub OIDC
+      - name: Configure AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::027224426067:role/GitHubActionsEduTrackRole
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # 6. Login to Amazon ECR
+      - name: Login to Amazon ECR
+        id: ecr_login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # 7. Build and push Docker image
+      - name: Build and push Docker image
+        id: build_push
+        env:
+          ECR_REGISTRY: ${{ steps.ecr_login.outputs.registry }}
+        run: |
+          IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+          echo "Building Docker image: $IMAGE_URI"
+
+          docker build -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+
+          echo "IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
+
+      # 8. Allow temporary SSH access from this GitHub runner
+      - name: Allow temporary EC2 SSH access
+        id: ssh_access
+        run: |
+          set -euo pipefail
+
+          RUNNER_IP=$(curl -fsS https://checkip.amazonaws.com)
+          RUNNER_CIDR="${RUNNER_IP}/32"
+
+          echo "Runner IP: $RUNNER_CIDR"
+
+          ERROR_FILE=$(mktemp)
+
+          if aws ec2 authorize-security-group-ingress \
+            --group-id "${{ secrets.EC2_SECURITY_GROUP_ID }}" \
+            --protocol tcp \
+            --port 22 \
+            --cidr "$RUNNER_CIDR" \
+            2>"$ERROR_FILE"; then
+
+            echo "rule_created=true" >> "$GITHUB_OUTPUT"
+
+          elif grep -q "InvalidPermission.Duplicate" "$ERROR_FILE"; then
+
+            echo "SSH rule already exists."
+            echo "rule_created=false" >> "$GITHUB_OUTPUT"
+
+          else
+            cat "$ERROR_FILE"
+            exit 1
+          fi
+
+          rm -f "$ERROR_FILE"
+          echo "runner_cidr=$RUNNER_CIDR" >> "$GITHUB_OUTPUT"
+
+      # 9. Prepare SSH after opening temporary access
+      - name: Prepare SSH connection
+        id: ssh_setup
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      # 10. Create environment file for EC2
+      - name: Prepare application environment
+        id: prepare_env
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+        run: |
+          set -euo pipefail
+
+          umask 077
+
+          printf 'MONGO_URI=%s\nSECRET_KEY=%s\n' \
+            "$MONGO_URI" "$SECRET_KEY" > edutrack.env
+
+      # 11. Deploy application on EC2
+      - name: Deploy application to EC2
+        id: deploy
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          IMAGE_URI: ${{ env.IMAGE_URI }}
+          IMAGE_TAG: ${{ env.IMAGE_TAG }}
+        run: |
+          set -euo pipefail
+
+          scp -i ~/.ssh/deploy_key \
+            edutrack.env \
+            "$EC2_USER@$EC2_HOST:/tmp/edutrack.env"
+
+          ssh -i ~/.ssh/deploy_key \
+            "$EC2_USER@$EC2_HOST" \
+            "IMAGE_URI='$IMAGE_URI' IMAGE_TAG='$IMAGE_TAG' AWS_REGION='${{ vars.AWS_REGION }}' bash -s" <<'REMOTE'
+
+          set -Eeuo pipefail
+
+          APP_NAME="student-management-app"
+          BACKUP_NAME="student-management-backup"
+          ENV_FILE="/tmp/edutrack.env"
+
+          rollback() {
+            echo "Deployment failed. Starting rollback."
+
+            docker rm -f "$APP_NAME" 2>/dev/null || true
+
+            if docker container inspect "$BACKUP_NAME" >/dev/null 2>&1; then
+              docker rename "$BACKUP_NAME" "$APP_NAME"
+              docker start "$APP_NAME"
+              echo "Previous application container restored."
+            else
+              echo "No previous application container available."
+            fi
+
+            rm -f "$ENV_FILE"
+          }
+
+          trap 'rollback' ERR
+
+          # Confirm Docker is available
+          docker info >/dev/null
+
+          # Confirm MongoDB is running
+          if ! docker inspect -f '{{.State.Running}}' student-management-mongo | grep -q true; then
+            echo "MongoDB container is not running."
+            exit 1
+          fi
+
+          # Confirm the Docker network exists
+          docker network inspect edutrack-network >/dev/null
+
+          # Authenticate EC2 to ECR using its instance IAM role
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin \
+              "$(echo "$IMAGE_URI" | cut -d/ -f1)"
+
+          # Pull the new image
+          docker pull "$IMAGE_URI"
+
+          # Remove an older backup if one exists
+          docker rm -f "$BACKUP_NAME" 2>/dev/null || true
+
+          # Preserve and stop the currently running application
+          if docker container inspect "$APP_NAME" >/dev/null 2>&1; then
+            docker rename "$APP_NAME" "$BACKUP_NAME"
+            docker stop "$BACKUP_NAME"
+          fi
+
+          # Start the new application
+          docker run -d \
+            --name "$APP_NAME" \
+            --restart unless-stopped \
+            --network edutrack-network \
+            -p 8000:5000 \
+            --env-file "$ENV_FILE" \
+            "$IMAGE_URI"
+
+          # Wait for the health endpoint
+          HEALTHY=false
+
+          for attempt in $(seq 1 12); do
+            if curl -fsS http://127.0.0.1:8000/health; then
+              HEALTHY=true
+              break
+            fi
+
+            echo "Waiting for application health check: $attempt/12"
+            sleep 10
+          done
+
+          if [ "$HEALTHY" != "true" ]; then
+            echo "Application health check failed."
+            exit 1
+          fi
+
+          # Deployment succeeded; remove the old container
+          docker rm -f "$BACKUP_NAME" 2>/dev/null || true
+
+          rm -f "$ENV_FILE"
+          trap - ERR
+
+          echo "Deployment completed successfully."
+          REMOTE
+
+      # 12. Remove temporary SSH access
+      - name: Remove temporary EC2 SSH access
+        id: ssh_cleanup
+        if: always() && steps.ssh_access.outputs.rule_created == 'true'
+        run: |
+          aws ec2 revoke-security-group-ingress \
+            --group-id "${{ secrets.EC2_SECURITY_GROUP_ID }}" \
+            --protocol tcp \
+            --port 22 \
+            --cidr "${{ steps.ssh_access.outputs.runner_cidr }}"
+
+      # 13. Remove temporary local environment file
+      - name: Clean up temporary files
+        if: always()
+        run: |
+          rm -f edutrack.env
+          rm -f ~/.ssh/deploy_key
+
+      # 14. Send success or failure email
+      - name: Send success or failure email
+        id: email
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          SMTP_SERVER: ${{ vars.SMTP_SERVER }}
+          SMTP_PORT: ${{ vars.SMTP_PORT }}
+          TEST_RESULT: ${{ steps.test.outcome }}
+          INSTALL_RESULT: ${{ steps.install.outcome }}
+          AWS_RESULT: ${{ steps.aws.outcome }}
+          ECR_RESULT: ${{ steps.ecr_login.outcome }}
+          BUILD_RESULT: ${{ steps.build_push.outcome }}
+          SSH_RESULT: ${{ steps.ssh_setup.outcome }}
+          DEPLOY_RESULT: ${{ steps.deploy.outcome }}
+          CLEANUP_RESULT: ${{ steps.ssh_cleanup.outcome }}
+          COMMIT_SHA: ${{ github.sha }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import os
+          import smtplib
+          from email.message import EmailMessage
+
+          status = os.getenv("JOB_STATUS", "unknown").upper()
+
+          stages = {
+              "Install dependencies": os.getenv("INSTALL_RESULT"),
+              "Run tests": os.getenv("TEST_RESULT"),
+              "Configure AWS": os.getenv("AWS_RESULT"),
+              "ECR login": os.getenv("ECR_RESULT"),
+              "Build and push image": os.getenv("BUILD_RESULT"),
+              "Prepare SSH": os.getenv("SSH_RESULT"),
+              "Deploy to EC2": os.getenv("DEPLOY_RESULT"),
+              "SSH cleanup": os.getenv("CLEANUP_RESULT"),
+          }
+
+          failed = [
+              name for name, result in stages.items()
+              if result == "failure"
+          ]
+
+          if status == "SUCCESS":
+              subject = "EduTrack CI/CD - Deployment Successful"
+              result_text = "The application was deployed successfully."
+          else:
+              subject = "EduTrack CI/CD - Pipeline Failed"
+              result_text = "The CI/CD pipeline failed."
+
+          stage_report = "\n".join(
+              f"{name}: {result or 'skipped'}"
+              for name, result in stages.items()
+          )
+
+          failed_text = ", ".join(failed) if failed else "Not identified"
+
+          body = f"""
+          EduTrack CI/CD Pipeline Report
+
+          Status: {status}
+
+          {result_text}
+
+          Commit SHA: {os.getenv("COMMIT_SHA")}
+          Docker Image Tag: {os.getenv("IMAGE_TAG")}
+          EC2 Host: {os.getenv("EC2_HOST")}
+          Application URL: http://{os.getenv("EC2_HOST")}:8000
+
+          Failed stage(s): {failed_text}
+
+          Stage results:
+          {stage_report}
+          """
+
+          message = EmailMessage()
+          message["Subject"] = subject
+          message["From"] = os.environ["SMTP_USERNAME"]
+          message["To"] = [
+              address.strip()
+              for address in os.environ["SMTP_TO"].replace(";", ",").split(",")
+              if address.strip()
+          ]
+          message.set_content(body)
+
+          with smtplib.SMTP_SSL(
+              os.environ["SMTP_SERVER"],
+              int(os.environ["SMTP_PORT"])
+          ) as server:
+              server.login(
+                  os.environ["SMTP_USERNAME"],
+                  os.environ["SMTP_PASSWORD"]
+              )
+              server.send_message(message)
+
+          print("Email notification sent.")
+          PY

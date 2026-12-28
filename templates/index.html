@@ -1,0 +1,90 @@
+{% extends "base.html" %} {% block title %}Dashboard | Student Management{%
+endblock %} {% block content %}
+
+<section class="page-header">
+  <div>
+    <h1>Student Dashboard</h1>
+    <p>Manage and monitor your student records.</p>
+  </div>
+
+  <a href="{{ url_for('add_student') }}" class="btn btn-primary">
+    + Add Student
+  </a>
+</section>
+
+<section class="stats-grid">
+  <div class="stat-card">
+    <span class="stat-label">Total Students</span>
+    <h2>{{ total_students }}</h2>
+    <p>Registered students</p>
+  </div>
+</section>
+
+<section class="content-card">
+  <div class="section-heading">
+    <div>
+      <h2>Student Records</h2>
+      <p>View and manage registered students.</p>
+    </div>
+  </div>
+
+  <div class="search-container">
+    <input
+      type="text"
+      id="studentSearch"
+      placeholder="Search by name, email or course..."
+      aria-label="Search students"
+    />
+  </div>
+
+  <div class="table-wrapper">
+    <table id="studentsTable">
+      <thead>
+        <tr>
+          <th>Student Name</th>
+          <th>Email</th>
+          <th>Course</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+
+      <tbody>
+        {% for student in students %}
+        <tr>
+          <td>{{ student.name }}</td>
+          <td>{{ student.email }}</td>
+          <td>{{ student.course }}</td>
+          <td class="action-buttons">
+            <a
+              href="{{ url_for('update_student', student_id=student._id) }}"
+              class="btn btn-small btn-edit"
+            >
+              Edit
+            </a>
+
+            <form
+              action="{{ url_for('delete_student', student_id=student._id) }}"
+              method="POST"
+              class="delete-form"
+            >
+              <button type="submit" class="btn btn-small btn-delete">
+                Delete
+              </button>
+            </form>
+          </td>
+        </tr>
+
+        {% else %}
+        <tr id="emptyRow">
+          <td colspan="4" class="empty-state">
+            No students registered yet.
+            <a href="{{ url_for('add_student') }}"> Add your first student </a>.
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{% endblock %}
