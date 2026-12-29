@@ -183,3 +183,5 @@ def test_health_failure(setup_app):
     assert response.status_code == 503
     assert response.json["status"] == "unhealthy"
     assert response.json["database"] == "disconnected"
+def test_intentional_failure():
+    assert 1 == 2
