@@ -64,6 +64,8 @@ jobs:
         env:
           ECR_REGISTRY: ${{ steps.ecr_login.outputs.registry }}
         run: |
+          set -euo pipefail
+
           IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
 
           echo "Building Docker image: $IMAGE_URI"
@@ -108,7 +110,7 @@ jobs:
           rm -f "$ERROR_FILE"
           echo "runner_cidr=$RUNNER_CIDR" >> "$GITHUB_OUTPUT"
 
-      # 9. Prepare SSH after opening temporary access
+      # 9. Prepare SSH connection
       - name: Prepare SSH connection
         id: ssh_setup
         env:
@@ -126,7 +128,7 @@ jobs:
           ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
-      # 10. Create environment file for EC2
+      # 10. Create application environment file
       - name: Prepare application environment
         id: prepare_env
         env:
@@ -134,7 +136,6 @@ jobs:
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
         run: |
           set -euo pipefail
-
           umask 077
 
           printf 'MONGO_URI=%s\nSECRET_KEY=%s\n' \
@@ -183,36 +184,28 @@ jobs:
 
           trap 'rollback' ERR
 
-          # Confirm Docker is available
           docker info >/dev/null
 
-          # Confirm MongoDB is running
           if ! docker inspect -f '{{.State.Running}}' student-management-mongo | grep -q true; then
             echo "MongoDB container is not running."
-            exit 1
+            false
           fi
 
-          # Confirm the Docker network exists
           docker network inspect edutrack-network >/dev/null
 
-          # Authenticate EC2 to ECR using its instance IAM role
           aws ecr get-login-password --region "$AWS_REGION" \
             | docker login --username AWS --password-stdin \
               "$(echo "$IMAGE_URI" | cut -d/ -f1)"
 
-          # Pull the new image
           docker pull "$IMAGE_URI"
 
-          # Remove an older backup if one exists
           docker rm -f "$BACKUP_NAME" 2>/dev/null || true
 
-          # Preserve and stop the currently running application
           if docker container inspect "$APP_NAME" >/dev/null 2>&1; then
             docker rename "$APP_NAME" "$BACKUP_NAME"
             docker stop "$BACKUP_NAME"
           fi
 
-          # Start the new application
           docker run -d \
             --name "$APP_NAME" \
             --restart unless-stopped \
@@ -221,7 +214,6 @@ jobs:
             --env-file "$ENV_FILE" \
             "$IMAGE_URI"
 
-          # Wait for the health endpoint
           HEALTHY=false
 
           for attempt in $(seq 1 12); do
@@ -236,10 +228,9 @@ jobs:
 
           if [ "$HEALTHY" != "true" ]; then
             echo "Application health check failed."
-            exit 1
+            false
           fi
 
-          # Deployment succeeded; remove the old container
           docker rm -f "$BACKUP_NAME" 2>/dev/null || true
 
           rm -f "$ENV_FILE"
@@ -259,7 +250,7 @@ jobs:
             --port 22 \
             --cidr "${{ steps.ssh_access.outputs.runner_cidr }}"
 
-      # 13. Remove temporary local environment file
+      # 13. Clean up temporary files
       - name: Clean up temporary files
         if: always()
         run: |
@@ -273,21 +264,30 @@ jobs:
         env:
           JOB_STATUS: ${{ job.status }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
+
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           SMTP_TO: ${{ secrets.SMTP_TO }}
           SMTP_SERVER: ${{ vars.SMTP_SERVER }}
           SMTP_PORT: ${{ vars.SMTP_PORT }}
-          TEST_RESULT: ${{ steps.test.outcome }}
+
+          CHECKOUT_RESULT: ${{ steps.checkout.outcome }}
           INSTALL_RESULT: ${{ steps.install.outcome }}
+          TEST_RESULT: ${{ steps.test.outcome }}
           AWS_RESULT: ${{ steps.aws.outcome }}
           ECR_RESULT: ${{ steps.ecr_login.outcome }}
           BUILD_RESULT: ${{ steps.build_push.outcome }}
+          SSH_ACCESS_RESULT: ${{ steps.ssh_access.outcome }}
           SSH_RESULT: ${{ steps.ssh_setup.outcome }}
+          PREPARE_ENV_RESULT: ${{ steps.prepare_env.outcome }}
           DEPLOY_RESULT: ${{ steps.deploy.outcome }}
           CLEANUP_RESULT: ${{ steps.ssh_cleanup.outcome }}
+
           COMMIT_SHA: ${{ github.sha }}
           IMAGE_TAG: ${{ github.sha }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
         run: |
           python - <<'PY'
           import os
@@ -297,12 +297,15 @@ jobs:
           status = os.getenv("JOB_STATUS", "unknown").upper()
 
           stages = {
+              "Checkout": os.getenv("CHECKOUT_RESULT"),
               "Install dependencies": os.getenv("INSTALL_RESULT"),
               "Run tests": os.getenv("TEST_RESULT"),
               "Configure AWS": os.getenv("AWS_RESULT"),
               "ECR login": os.getenv("ECR_RESULT"),
               "Build and push image": os.getenv("BUILD_RESULT"),
+              "Allow SSH access": os.getenv("SSH_ACCESS_RESULT"),
               "Prepare SSH": os.getenv("SSH_RESULT"),
+              "Prepare application environment": os.getenv("PREPARE_ENV_RESULT"),
               "Deploy to EC2": os.getenv("DEPLOY_RESULT"),
               "SSH cleanup": os.getenv("CLEANUP_RESULT"),
           }
@@ -333,12 +336,17 @@ jobs:
 
           {result_text}
 
+          Branch: {os.getenv("BRANCH_NAME")}
           Commit SHA: {os.getenv("COMMIT_SHA")}
           Docker Image Tag: {os.getenv("IMAGE_TAG")}
-          EC2 Host: {os.getenv("EC2_HOST")}
+
+          EC2 Instance: {os.getenv("EC2_HOST")}
           Application URL: http://{os.getenv("EC2_HOST")}:8000
 
           Failed stage(s): {failed_text}
+
+          Pipeline Run:
+          {os.getenv("RUN_URL")}
 
           Stage results:
           {stage_report}
@@ -354,15 +362,24 @@ jobs:
           ]
           message.set_content(body)
 
-          with smtplib.SMTP_SSL(
-              os.environ["SMTP_SERVER"],
-              int(os.environ["SMTP_PORT"])
-          ) as server:
-              server.login(
-                  os.environ["SMTP_USERNAME"],
-                  os.environ["SMTP_PASSWORD"]
-              )
-              server.send_message(message)
+          smtp_server = os.environ["SMTP_SERVER"]
+          smtp_port = int(os.environ["SMTP_PORT"])
+
+          if smtp_port == 465:
+              with smtplib.SMTP_SSL(smtp_server, smtp_port) as server:
+                  server.login(
+                      os.environ["SMTP_USERNAME"],
+                      os.environ["SMTP_PASSWORD"]
+                  )
+                  server.send_message(message)
+          else:
+              with smtplib.SMTP(smtp_server, smtp_port) as server:
+                  server.starttls()
+                  server.login(
+                      os.environ["SMTP_USERNAME"],
+                      os.environ["SMTP_PASSWORD"]
+                  )
+                  server.send_message(message)
 
           print("Email notification sent.")
           PY
